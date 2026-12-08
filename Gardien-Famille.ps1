@@ -7,11 +7,11 @@
 #  Reservee au compte administrateur du parent.
 #  Installation : double-clic sur Installer-Gardien.cmd
 # ==========================================================
-# GARDIEN-VERSION 1.6
+# GARDIEN-VERSION 1.7
 param([switch]$Moteur, [switch]$Serveur, [switch]$Installer, [switch]$Desinstaller, [switch]$SansMaj)
 $ErrorActionPreference = 'Stop'
 
-$Version        = '1.6'
+$Version        = '1.7'
 $PortWeb        = 8766
 $NomTacheWeb    = 'GardienFamille-Serveur'
 $UrlMiseAJour   = 'https://raw.githubusercontent.com/Estawa/gardien-famille/main/'
@@ -88,6 +88,7 @@ function Nouveau-Profil([string]$nom, [string]$compte) {
         temps_actif = $false; min_semaine = 120; min_weekend = 180
         heure_debut = '08:00'; heure_fin = '20:30'
         bonus_date = $null; bonus_min = 0
+        depuis_cx = $null; depuis_hist = $null; depuis_tent = $null; histo_masques = @()
     }
 }
 
@@ -97,6 +98,7 @@ function Completer-Profil($p) {
         temps_actif = $false; min_semaine = 120; min_weekend = 180
         heure_debut = '08:00'; heure_fin = '20:30'
         bonus_date = $null; bonus_min = 0
+        depuis_cx = $null; depuis_hist = $null; depuis_tent = $null; histo_masques = @()
     }
     foreach ($k in $defauts.Keys) {
         if (-not ($p.PSObject.Properties.Name -contains $k)) { Add-Member -InputObject $p -NotePropertyName $k -NotePropertyValue $defauts[$k] }
@@ -606,8 +608,11 @@ function Lire-Tentatives($p, [int]$jours) {
         $ev = Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-DNS-Client/Operational'; Id = 3006; StartTime = (Get-Date).AddDays(-$jours) } -MaxEvents 40000 -ErrorAction Stop
     } catch { return @() }
     $compte = @{}
+    $dep = $null
+    if ($p.PSObject.Properties.Name -contains 'depuis_tent') { $dep = Depuis-Texte $p.depuis_tent }
     foreach ($e in $ev) {
         $t = $e.TimeCreated
+        if ($dep -and $t -le $dep) { continue }
         $dans = $false
         foreach ($s in $sess) {
             $fin = $now
@@ -627,6 +632,81 @@ function Lire-Tentatives($p, [int]$jours) {
         }
     }
     return @($compte.Values | Sort-Object Derniere -Descending)
+}
+
+# ================== HISTORIQUES : lignes affichables et effacement ==================
+# « Effacer » masque la ligne dans Gardien (liste de lignes masquees, ou « tout avant telle date ») :
+# l'historique propre d'Edge et de Windows n'est pas touche.
+function Cle-Ligne([string]$genre, [datetime]$date, [string]$texte) {
+    $t = $texte
+    if ($t.Length -gt 120) { $t = $t.Substring(0, 120) }
+    return ($genre + '|' + $date.ToString('yyyyMMddHHmmss', $Inv) + '|' + $t)
+}
+
+function Est-Masque($p, [string]$genre, [datetime]$date, [string]$cle) {
+    $prop = 'depuis_' + $genre
+    $d = $null
+    if ($p.PSObject.Properties.Name -contains $prop) { $d = Depuis-Texte $p.$prop }
+    if ($d -and $date -lt $d) { return $true }
+    return (@($p.histo_masques) -contains $cle)
+}
+
+function Lignes-Historique($p, [string]$genre, [int]$jours = 7, [bool]$seulHors = $false) {
+    $res = @()
+    if ($genre -eq 'cx') {
+        foreach ($s in (Lire-Sessions $p.compte $jours | Sort-Object Debut -Descending)) {
+            $cle = Cle-Ligne 'cx' $s.Debut ''
+            if (Est-Masque $p 'cx' $s.Debut $cle) { continue }
+            $jour = $s.Debut.ToString('dddd dd/MM/yyyy', $Fr)
+            $deb = $s.Debut.ToString('HH:mm', $Fr)
+            $fin = '(en cours)'; $duree = '...'; $minutes = 0
+            if ($s.Fin) {
+                $d = $s.Fin - $s.Debut
+                $minutes = $d.TotalMinutes
+                $duree = Format-Duree $d
+                $fin = $s.Fin.ToString('HH:mm', $Fr)
+                if ($s.Fin.Date -ne $s.Debut.Date) { $fin = $s.Fin.ToString('dd/MM HH:mm', $Fr) }
+            } elseif (-not $s.Ouverte) { $fin = '(non terminée)'; $duree = '?' }
+            $res += [pscustomobject]@{ Cle = $cle; Date = $s.Debut; Jour = $jour; Debut = $deb; Fin = $fin; Duree = $duree; Minutes = $minutes
+                L1 = ($s.Debut.ToString('ddd dd/MM', $Fr) + ' : ' + $deb + ' → ' + $fin); L2 = $duree; Rouge = $false }
+        }
+    }
+    elseif ($genre -eq 'hist') {
+        foreach ($l in (Lire-HistoriqueEdge $p | Sort-Object Date -Descending)) {
+            if ($seulHors -and $l.Statut -ne 'HORS LISTE' -and $l.Type -ne 'Recherche') { continue }
+            $cle = Cle-Ligne 'hist' $l.Date ($l.Type + ' ' + $l.Contenu)
+            if (Est-Masque $p 'hist' $l.Date $cle) { continue }
+            $res += [pscustomobject]@{ Cle = $cle; Date = $l.Date; Type = $l.Type; Contenu = $l.Contenu; Statut = $l.Statut
+                L1 = ($l.Type + ' : ' + $l.Contenu); L2 = ($l.Date.ToString('dd/MM HH:mm', $Fr) + $(if ($l.Statut) { '  ' + $l.Statut } else { '' })); Rouge = ($l.Statut -eq 'HORS LISTE') }
+        }
+    }
+    elseif ($genre -eq 'tent') {
+        $dep = $null
+        if ($p.PSObject.Properties.Name -contains 'depuis_tent') { $dep = Depuis-Texte $p.depuis_tent }
+        foreach ($l in (Lire-Tentatives $p $jours)) {
+            $cle = Cle-Ligne 'tent' $l.Derniere $l.Domaine
+            if (Est-Masque $p 'tent' $l.Derniere $cle) { continue }
+            $res += [pscustomobject]@{ Cle = $cle; Date = $l.Derniere; Domaine = $l.Domaine; N = $l.N
+                L1 = $l.Domaine; L2 = ([string]$l.N + ' fois, dernière : ' + $l.Derniere.ToString('dd/MM HH:mm', $Fr)); Rouge = $true }
+        }
+    }
+    return $res
+}
+
+function Masquer-Lignes([string]$compte, [string[]]$cles) {
+    $ok = @($cles | Where-Object { $_ -match '^(cx|hist|tent)\|' -and $_.Length -le 200 } | Select-Object -First 1000)
+    if ($ok.Count -eq 0) { return }
+    Modifier-Compte $compte { param($p) $p.histo_masques = @(@($p.histo_masques) + $ok | Select-Object -Unique) }
+}
+
+function Tout-Masquer([string]$compte, [string]$genre) {
+    if ($genre -notin @('cx', 'hist', 'tent')) { throw 'Genre inconnu.' }
+    $maint = Vers-Texte (Get-Date)
+    Modifier-Compte $compte { param($p)
+        $prop = 'depuis_' + $genre
+        $p.$prop = $maint
+        $p.histo_masques = @(@($p.histo_masques) | Where-Object { -not ([string]$_).StartsWith($genre + '|') })
+    }
 }
 
 # ================== MISE A JOUR AUTOMATIQUE ==================
@@ -814,20 +894,37 @@ function Action-Api($d) {
     $c = Lire-Config
     $existe = $false
     foreach ($p in $c.profils) { if ($p.compte -ieq $compte) { $existe = $true; $nom = $p.nom } }
-    if ($d.action -ne 'etat' -and $d.action -ne 'connexions' -and -not $existe) { throw 'Profil inconnu.' }
+    if ($d.action -ne 'etat' -and -not $existe) { throw 'Profil inconnu.' }
     $min = 0
     if ($d.minutes) { $min = [int]$d.minutes }
     if ($min -lt 0 -or $min -gt 100000) { throw 'Duree invalide.' }
     switch ([string]$d.action) {
         'etat' { return (Etat-Api) }
-        'connexions' {
+        'liste' {
+            $pr = $null
+            foreach ($p in $c.profils) { if ($p.compte -ieq $compte) { $pr = $p } }
+            if (-not $pr) { throw 'Profil inconnu.' }
+            $g = [string]$d.genre
+            $jours = 7
+            if ($g -eq 'cx') { $jours = 30 }
             $out = @()
-            foreach ($s in (Lire-Sessions $compte 7 | Sort-Object Debut -Descending)) {
-                $fin = '(en cours)'; $du = ''
-                if ($s.Fin) { $fin = $s.Fin.ToString('HH:mm', $Fr); $du = Format-Duree ($s.Fin - $s.Debut) }
-                $out += [pscustomobject]@{ jour = $s.Debut.ToString('ddd dd/MM', $Fr); debut = $s.Debut.ToString('HH:mm', $Fr); fin = $fin; duree = $du }
+            $n = 0
+            foreach ($l in (Lignes-Historique $pr $g $jours ([bool]$d.seulHors))) {
+                $out += [pscustomobject]@{ cle = $l.Cle; l1 = $l.L1; l2 = $l.L2; rouge = [bool]$l.Rouge }
+                $n++
+                if ($n -ge 300) { break }
             }
             return $out
+        }
+        'effacer' {
+            Masquer-Lignes $compte @($d.cles | ForEach-Object { [string]$_ })
+            Ecrire-Journal ($nom + " : lignes d'historique effacees depuis le telephone")
+            return @{ ok = $true }
+        }
+        'toutEffacer' {
+            Tout-Masquer $compte ([string]$d.genre)
+            Ecrire-Journal ($nom + " : historique (" + [string]$d.genre + ") efface depuis le telephone")
+            return @{ ok = $true }
         }
         'couper' {
             Modifier-Compte $compte { param($p)
@@ -931,7 +1028,7 @@ function Serveur-Traiter($ctx) {
     try {
         $r = Action-Api $d
         $json = ConvertTo-Json -InputObject @($r) -Depth 6 -Compress
-        if ($d.action -ne 'etat' -and $d.action -ne 'connexions') { $json = '[{"ok":true}]' }
+        if ($d.action -ne 'etat' -and $d.action -ne 'liste') { $json = '[{"ok":true}]' }
         Repondre $ctx 200 'application/json' $json
     } catch {
         $m = ($_.Exception.Message -replace '"', "'")
@@ -1019,7 +1116,7 @@ async function charger(){
     if(p.temps_actif)h+='<div>Temps restant : '+(p.raison?'<span class="ko">'+p.raison+'</span>':duree(p.restant))+'</div>';
     h+='<div style="margin-top:8px">';
     h+=p.coupe?'<button class="v" data-a="retablir">Rétablir internet</button>':'<button class="r" data-a="couper">Couper…</button>';
-    h+='<button data-a="bonus">+ temps</button><button class="g" data-a="deconnecter">Fermer la session</button><button class="g" data-a="cx">Connexions</button></div>';
+    h+='<button data-a="bonus">+ temps</button><button class="g" data-a="deconnecter">Fermer la session</button></div><div style="margin-top:6px"><button class="g" data-a="liste" data-g="cx">Connexions</button><button class="g" data-a="liste" data-g="hist">Recherches et visites</button><button class="g" data-a="liste" data-g="tent">Tentatives</button></div>';
     h+='<div id="cx_'+p.compte+'"></div><h3 style="margin:14px 0 4px">Sites</h3>';
     p.sites.forEach(function(s){
       h+='<div class="s"><span>'+s.domaine+' <small>'+(s.etat=='bloque'?'<span class="b">bloqué</span>':(s.jusqua?'jusqu\'au '+s.jusqua:''))+'</small></span><span>'
@@ -1031,6 +1128,36 @@ async function charger(){
     d.querySelectorAll('button').forEach(function(b){b.onclick=function(){clic(p,b,d)}});
   });
 }
+function esc(t){return String(t==null?'':t).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;')}
+var TITRES={cx:'Connexions (30 jours)',hist:'Recherches et visites',tent:'Tentatives réseau (7 jours)'};
+async function voirListe(p,g,seul){
+  var z=document.getElementById('cx_'+p.compte),r;
+  try{r=await api('/api/action',{action:'liste',compte:p.compte,genre:g})}catch(e){alert(e.message);return}
+  var h='<h3 style="margin:14px 0 4px">'+TITRES[g]+'</h3>';
+  if(!r.length){h+='<div class="s">Rien à afficher.</div><button class="g" data-x="fermer">Fermer</button>'}
+  else{
+    h+='<div><button class="g" data-x="tous">Tout cocher</button><button class="r" data-x="sel">Effacer la sélection</button><button class="r" data-x="all">Tout effacer</button><button class="g" data-x="fermer">Fermer</button></div>';
+    r.forEach(function(l,i){h+='<div class="s"><label style="display:flex;gap:10px;align-items:center;flex:1"><input type="checkbox" style="width:auto;margin:0" data-k="'+i+'"><span style="'+(l.rouge?'color:#b3261e':'')+'">'+esc(l.l1)+'<br><small>'+esc(l.l2)+'</small></span></label></div>'});
+  }
+  z.innerHTML=h;
+  z.querySelectorAll('button').forEach(function(b){b.onclick=async function(){
+    var x=b.dataset.x;
+    if(x=='fermer'){z.innerHTML='';return}
+    if(x=='tous'){z.querySelectorAll('input[type=checkbox]').forEach(function(c){c.checked=true});return}
+    try{
+      if(x=='sel'){
+        var cles=[];z.querySelectorAll('input[type=checkbox]').forEach(function(c){if(c.checked)cles.push(r[parseInt(c.dataset.k,10)].cle)});
+        if(!cles.length){alert('Coche d\'abord une ou plusieurs lignes.');return}
+        if(!confirm('Effacer '+cles.length+' ligne(s) ?'))return;
+        await api('/api/action',{action:'effacer',compte:p.compte,cles:cles});
+      }else if(x=='all'){
+        if(!confirm('Effacer TOUT cet historique ? C\'est définitif.'))return;
+        await api('/api/action',{action:'toutEffacer',compte:p.compte,genre:g});
+      }
+      voirListe(p,g);
+    }catch(e){alert(e.message)}
+  }});
+}
 async function clic(p,b,d){
   var act=b.dataset.a,o={action:act,compte:p.compte};
   if(act=='couper'){var m=await demande('Couper combien de minutes ? (0 = jusqu\'à rétablissement)','60');if(m===null)return;o.minutes=m}
@@ -1040,15 +1167,11 @@ async function clic(p,b,d){
   else if(act=='debloquer'){o.domaine=b.dataset.d}
   else if(act=='retirer'){if(!confirm('Retirer '+b.dataset.d+' ?'))return;o.domaine=b.dataset.d}
   else if(act=='autoriser'){o.domaine=d.querySelector('.nd').value;var v=d.querySelector('.nm').value;o.minutes=v?parseInt(v,10):0}
-  else if(act=='cx'){
-    try{var r=await api('/api/action',{action:'connexions',compte:p.compte});
-      var z=document.getElementById('cx_'+p.compte);
-      z.innerHTML=r.length?r.map(function(s){return'<div class="s"><span>'+s.jour+' · '+s.debut+' → '+s.fin+'</span><span>'+s.duree+'</span></div>'}).join(''):'<div class="s">Aucune connexion (7 jours)</div>'}catch(e){alert(e.message)}
-    return}
+  else if(act=='liste'){await voirListe(p,b.dataset.g);return}
   agir(o);
 }
 if(T)charger();else connexion();
-setInterval(function(){if(T&&!document.hidden)charger()},60000);
+setInterval(function(){if(T&&!document.hidden&&!document.querySelector('[data-x]'))charger()},60000);
 </script></body></html>
 '@
 
@@ -1060,7 +1183,7 @@ function Sur-Erreur($e) {
     [void][Windows.Forms.MessageBox]::Show(("Erreur : " + $e.Exception.Message), 'Gardien Famille', 'OK', 'Error')
 }
 
-function Nouvelle-Grille($colonnes) {
+function Nouvelle-Grille($colonnes, [bool]$multi = $false) {
     $g = New-Object Windows.Forms.DataGridView
     $g.Dock = 'Fill'
     $g.ReadOnly = $true
@@ -1068,7 +1191,7 @@ function Nouvelle-Grille($colonnes) {
     $g.AllowUserToDeleteRows = $false
     $g.RowHeadersVisible = $false
     $g.SelectionMode = 'FullRowSelect'
-    $g.MultiSelect = $false
+    $g.MultiSelect = $multi
     $g.AutoSizeColumnsMode = 'Fill'
     $g.BackgroundColor = [Drawing.Color]::White
     foreach ($col in $colonnes) { [void]$g.Columns.Add($col, $col) }
@@ -1350,26 +1473,17 @@ function Charger-Temps {
 function Remplir-Connexions {
     $g = $script:gCx
     $g.Rows.Clear()
-    if (-not $script:Compte) { return }
+    $p = Profil-Courant
+    if (-not $p) { return }
     $jours = [int](($script:cbCx.SelectedItem -as [string]) -replace '\D', '')
-    $sess = @(Lire-Sessions $script:Compte $jours)
-    $total = [TimeSpan]::Zero
-    foreach ($s in ($sess | Sort-Object Debut -Descending)) {
-        $jour = $s.Debut.ToString('dddd dd/MM/yyyy', $Fr)
-        $deb = $s.Debut.ToString('HH:mm', $Fr)
-        if ($s.Fin) {
-            $d = $s.Fin - $s.Debut
-            $total += $d
-            $fin = $s.Fin.ToString('HH:mm', $Fr)
-            if ($s.Fin.Date -ne $s.Debut.Date) { $fin = $s.Fin.ToString('dd/MM HH:mm', $Fr) }
-            [void]$g.Rows.Add($jour, $deb, $fin, (Format-Duree $d))
-        } elseif ($s.Ouverte) {
-            [void]$g.Rows.Add($jour, $deb, '(en cours)', '...')
-        } else {
-            [void]$g.Rows.Add($jour, $deb, '(non terminée)', '?')
-        }
+    $lignes = @(Lignes-Historique $p 'cx' $jours)
+    $total = 0.0
+    foreach ($l in $lignes) {
+        $i = $g.Rows.Add($l.Jour, $l.Debut, $l.Fin, $l.Duree)
+        $g.Rows[$i].Tag = $l.Cle
+        $total += $l.Minutes
     }
-    $script:lblCx.Text = 'Total sur la période : ' + (Format-Duree $total) + '   (' + $sess.Count + ' connexion(s))'
+    $script:lblCx.Text = 'Total sur la période : ' + (Format-Duree ([TimeSpan]::FromMinutes($total))) + '   (' + $lignes.Count + ' connexion(s))'
 }
 
 # ---------- onglet Recherches ----------
@@ -1378,16 +1492,13 @@ function Remplir-Historique {
     $g.Rows.Clear()
     $p = Profil-Courant
     if (-not $p) { return }
-    $lignes = @(Lire-HistoriqueEdge $p | Sort-Object Date -Descending)
-    $seulHors = $script:chkHors.Checked
-    $n = 0
+    $lignes = @(Lignes-Historique $p 'hist' 7 ([bool]$script:chkHors.Checked))
     foreach ($l in $lignes) {
-        if ($seulHors -and $l.Statut -ne 'HORS LISTE' -and $l.Type -ne 'Recherche') { continue }
         $i = $g.Rows.Add($l.Date.ToString('dd/MM/yyyy HH:mm', $Fr), $l.Type, $l.Contenu, $l.Statut)
-        if ($l.Statut -eq 'HORS LISTE') { $g.Rows[$i].DefaultCellStyle.BackColor = [Drawing.Color]::MistyRose }
-        $n++
+        $g.Rows[$i].Tag = $l.Cle
+        if ($l.Rouge) { $g.Rows[$i].DefaultCellStyle.BackColor = [Drawing.Color]::MistyRose }
     }
-    $script:lblHist.Text = "$n ligne(s). Les lignes roses sont des sites hors de la liste autorisée."
+    $script:lblHist.Text = ([string]$lignes.Count) + " ligne(s). Les lignes roses sont des sites hors de la liste autorisée."
 }
 
 # ---------- onglet Tentatives ----------
@@ -1396,9 +1507,35 @@ function Remplir-Tentatives {
     $g.Rows.Clear()
     $p = Profil-Courant
     if (-not $p) { return }
-    $lignes = @(Lire-Tentatives $p 7)
-    foreach ($l in $lignes) { [void]$g.Rows.Add($l.Domaine, $l.N, $l.Derniere.ToString('dd/MM/yyyy HH:mm', $Fr)) }
+    $lignes = @(Lignes-Historique $p 'tent' 7)
+    foreach ($l in $lignes) {
+        $i = $g.Rows.Add($l.Domaine, $l.N, $l.Date.ToString('dd/MM/yyyy HH:mm', $Fr))
+        $g.Rows[$i].Tag = $l.Cle
+    }
     $script:lblTent.Text = $lignes.Count.ToString() + ' nom(s) de sites demandés pendant ses sessions (7 derniers jours), hors liste autorisée.'
+}
+
+function Rafraichir-Genre([string]$genre) {
+    switch ($genre) { 'cx' { Remplir-Connexions } 'hist' { Remplir-Historique } 'tent' { Remplir-Tentatives } }
+}
+
+function Effacer-Selection($grille, [string]$genre) {
+    $cles = @()
+    foreach ($r in $grille.SelectedRows) { if ($r.Tag) { $cles += [string]$r.Tag } }
+    if ($cles.Count -eq 0) { [void][Windows.Forms.MessageBox]::Show("Sélectionne d'abord une ou plusieurs lignes (Ctrl ou Maj + clic pour en choisir plusieurs).", 'Gardien Famille'); return }
+    $rep = [Windows.Forms.MessageBox]::Show("Effacer " + $cles.Count + " ligne(s) de la liste ?", 'Gardien Famille', 'YesNo', 'Question')
+    if ($rep -ne 'Yes') { return }
+    Masquer-Lignes $script:Compte $cles
+    Ecrire-Journal ($script:NomCourant + " : " + $cles.Count + " ligne(s) d'historique effacée(s) (" + $genre + ")")
+    Rafraichir-Genre $genre
+}
+
+function Tout-Effacer-Genre([string]$genre) {
+    $rep = [Windows.Forms.MessageBox]::Show("Effacer TOUT cet historique dans Gardien ? Cette action est définitive.", 'Gardien Famille', 'YesNo', 'Warning')
+    if ($rep -ne 'Yes') { return }
+    Tout-Masquer $script:Compte $genre
+    Ecrire-Journal ($script:NomCourant + " : historique entièrement effacé (" + $genre + ")")
+    Rafraichir-Genre $genre
 }
 
 function Texte-Diagnostic {
@@ -1629,27 +1766,36 @@ function Lancer-Gui {
 
     # ---- Onglet Connexions ----
     $p4 = New-Object Windows.Forms.TabPage; $p4.Text = 'Connexions'
-    $script:gCx = Nouvelle-Grille @('Jour', 'Début', 'Fin', 'Durée')
+    $script:gCx = Nouvelle-Grille @('Jour', 'Début', 'Fin', 'Durée') $true
     $bar4 = New-Object Windows.Forms.Panel; $bar4.Dock = 'Top'; $bar4.Height = 46
     $script:cbCx = New-Object Windows.Forms.ComboBox
     $script:cbCx.DropDownStyle = 'DropDownList'; $script:cbCx.Location = Pt 8 11; $script:cbCx.Size = Sz 110 24
     [void]$script:cbCx.Items.Add('7 jours'); [void]$script:cbCx.Items.Add('30 jours'); $script:cbCx.SelectedIndex = 0
     $bCx = Nouveau-Bouton 'Actualiser' 128 100
-    $script:lblCx = New-Object Windows.Forms.Label; $script:lblCx.Location = Pt 245 15; $script:lblCx.AutoSize = $true
-    $bar4.Controls.AddRange(@($script:cbCx, $bCx, $script:lblCx))
+    $script:lblCx = New-Object Windows.Forms.Label; $script:lblCx.Location = Pt 600 15; $script:lblCx.AutoSize = $true
+    $bCxE = Nouveau-Bouton 'Effacer la sélection' 238 160
+    $bCxT = Nouveau-Bouton 'Tout effacer' 404 110
+    $bar4.Controls.AddRange(@($script:cbCx, $bCx, $bCxE, $bCxT, $script:lblCx))
+    $bCxE.Add_Click({ try { Effacer-Selection $script:gCx 'cx' } catch { Sur-Erreur $_ } })
+    $bCxT.Add_Click({ try { Tout-Effacer-Genre 'cx' } catch { Sur-Erreur $_ } })
     $p4.Controls.Add($script:gCx); $p4.Controls.Add($bar4)
     $bCx.Add_Click({ try { Remplir-Connexions } catch { Sur-Erreur $_ } })
     $script:cbCx.Add_SelectedIndexChanged({ try { Remplir-Connexions } catch { Sur-Erreur $_ } })
 
     # ---- Onglet Recherches et visites ----
     $p5 = New-Object Windows.Forms.TabPage; $p5.Text = 'Recherches et visites'
-    $script:gHist = Nouvelle-Grille @('Date', 'Type', 'Contenu', 'Statut')
+    $script:gHist = Nouvelle-Grille @('Date', 'Type', 'Contenu', 'Statut') $true
     $bar5 = New-Object Windows.Forms.Panel; $bar5.Dock = 'Top'; $bar5.Height = 46
     $bH = Nouveau-Bouton 'Actualiser' 8 100
     $script:chkHors = New-Object Windows.Forms.CheckBox
     $script:chkHors.Text = 'Seulement recherches et sites hors liste'; $script:chkHors.Location = Pt 120 14; $script:chkHors.AutoSize = $true
-    $script:lblHist = New-Object Windows.Forms.Label; $script:lblHist.Location = Pt 420 15; $script:lblHist.AutoSize = $true
-    $bar5.Controls.AddRange(@($bH, $script:chkHors, $script:lblHist))
+    $script:chkHors.Location = Pt 120 14
+    $bHE = Nouveau-Bouton 'Effacer la sélection' 400 160
+    $bHT = Nouveau-Bouton 'Tout effacer' 566 110
+    $script:lblHist = New-Object Windows.Forms.Label; $script:lblHist.Location = Pt 686 15; $script:lblHist.AutoSize = $true
+    $bar5.Controls.AddRange(@($bH, $script:chkHors, $bHE, $bHT, $script:lblHist))
+    $bHE.Add_Click({ try { Effacer-Selection $script:gHist 'hist' } catch { Sur-Erreur $_ } })
+    $bHT.Add_Click({ try { Tout-Effacer-Genre 'hist' } catch { Sur-Erreur $_ } })
     $p5.Controls.Add($script:gHist); $p5.Controls.Add($bar5)
     $bH.Add_Click({ try { Remplir-Historique } catch { Sur-Erreur $_ } })
     $script:chkHors.Add_CheckedChanged({ try { Remplir-Historique } catch { Sur-Erreur $_ } })
@@ -1658,11 +1804,15 @@ function Lancer-Gui {
 
     # ---- Onglet Tentatives reseau ----
     $p6 = New-Object Windows.Forms.TabPage; $p6.Text = 'Tentatives (réseau)'
-    $script:gTent = Nouvelle-Grille @('Site demandé', 'Nombre', 'Dernière fois')
+    $script:gTent = Nouvelle-Grille @('Site demandé', 'Nombre', 'Dernière fois') $true
     $bar6 = New-Object Windows.Forms.Panel; $bar6.Dock = 'Top'; $bar6.Height = 46
     $bT = Nouveau-Bouton 'Actualiser' 8 100
-    $script:lblTent = New-Object Windows.Forms.Label; $script:lblTent.Location = Pt 120 15; $script:lblTent.AutoSize = $true
-    $bar6.Controls.AddRange(@($bT, $script:lblTent))
+    $bTE = Nouveau-Bouton 'Effacer la sélection' 116 160
+    $bTT = Nouveau-Bouton 'Tout effacer' 282 110
+    $script:lblTent = New-Object Windows.Forms.Label; $script:lblTent.Location = Pt 402 15; $script:lblTent.AutoSize = $true
+    $bar6.Controls.AddRange(@($bT, $bTE, $bTT, $script:lblTent))
+    $bTE.Add_Click({ try { Effacer-Selection $script:gTent 'tent' } catch { Sur-Erreur $_ } })
+    $bTT.Add_Click({ try { Tout-Effacer-Genre 'tent' } catch { Sur-Erreur $_ } })
     $p6.Controls.Add($script:gTent); $p6.Controls.Add($bar6)
     $bT.Add_Click({ try { Remplir-Tentatives } catch { Sur-Erreur $_ } })
 
