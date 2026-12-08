@@ -7,12 +7,12 @@
 #  Reservee au compte administrateur du parent.
 #  Installation : double-clic sur Installer-Gardien.cmd
 # ==========================================================
-# GARDIEN-VERSION 1.3
+# GARDIEN-VERSION 1.4
 param([switch]$Moteur, [switch]$Serveur, [switch]$Installer, [switch]$Desinstaller, [switch]$SansMaj)
 $ErrorActionPreference = 'Stop'
 
-$Version        = '1.3'
-$PortWeb        = 8765
+$Version        = '1.4'
+$PortWeb        = 8766
 $NomTacheWeb    = 'GardienFamille-Serveur'
 $UrlMiseAJour   = 'https://raw.githubusercontent.com/Estawa/gardien-famille/main/'
 $NomScript      = 'Gardien-Famille.ps1'
