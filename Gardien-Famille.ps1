@@ -7,11 +7,11 @@
 #  Reservee au compte administrateur du parent.
 #  Installation : double-clic sur Installer-Gardien.cmd
 # ==========================================================
-# GARDIEN-VERSION 1.4
+# GARDIEN-VERSION 1.5
 param([switch]$Moteur, [switch]$Serveur, [switch]$Installer, [switch]$Desinstaller, [switch]$SansMaj)
 $ErrorActionPreference = 'Stop'
 
-$Version        = '1.4'
+$Version        = '1.5'
 $PortWeb        = 8766
 $NomTacheWeb    = 'GardienFamille-Serveur'
 $UrlMiseAJour   = 'https://raw.githubusercontent.com/Estawa/gardien-famille/main/'
@@ -109,6 +109,38 @@ function Compte-Probable([string]$motif) {
     $w = Get-CimInstance Win32_UserProfile | Where-Object { $_.LocalPath -match $motif -and -not $_.Special } | Select-Object -First 1
     if ($w) { return (Split-Path $w.LocalPath -Leaf) }
     return 'maely'
+}
+
+function Sites-DepuisEdge([string]$compte) {
+    # sites deja autorises dans Edge pour ce compte (regles posees par une ancienne version ou le script de verrou)
+    $res = @()
+    $pw = Trouver-ProfilWin $compte
+    if (-not $pw) { return $res }
+    $script:impo = @()
+    try {
+        Avec-Profil $pw { param($racine)
+            $k = "$racine\Software\Policies\Microsoft\Edge\URLAllowlist"
+            if (Test-Path $k) {
+                $kk = Get-Item $k
+                foreach ($n in $kk.GetValueNames()) { $script:impo += [string]$kk.GetValue($n) }
+            }
+        }
+    } catch { }
+    foreach ($v in $script:impo) {
+        $t = ($v -replace '^\[\*\.\]', '') -replace '^\*\.', ''
+        $d = Normaliser-Domaine $t
+        if ($d -and ($res -notcontains $d)) { $res += $d }
+    }
+    return $res
+}
+
+function Profil-Avec-Import([string]$nom, [string]$compte) {
+    $np = Nouveau-Profil $nom $compte
+    $imp = @(Sites-DepuisEdge $compte)
+    if ($imp.Count -gt 0) {
+        $np.sites = @($imp | ForEach-Object { [pscustomobject]@{ domaine = $_; expire = $null; pause = $null } })
+    }
+    return $np
 }
 
 function Lire-Config {
@@ -1699,7 +1731,7 @@ function Lancer-Gui {
                 $rep = [Windows.Forms.MessageBox]::Show("Ce compte est ADMINISTRATEUR : l'enfant pourrait contourner toutes les protections. Passe-le en compte standard dans Windows. Créer quand même le profil ?", 'Gardien Famille', 'YesNo', 'Warning')
                 if ($rep -ne 'Yes') { return }
             }
-            $c.profils = @($c.profils) + (Nouveau-Profil $r.Nom $r.Compte)
+            $c.profils = @($c.profils) + (Profil-Avec-Import $r.Nom $r.Compte)
             Sauver-Config $c
             Ecrire-Journal ("Profil créé : " + $r.Nom + " (" + $r.Compte + ")")
             Remplir-Profils $r.Compte
@@ -1730,12 +1762,22 @@ function Lancer-Gui {
     $f.Add_Shown({ try {
         $c = Lire-Config
         if (@($c.profils).Count -eq 0) {
-            [void][Windows.Forms.MessageBox]::Show("Aucun profil pour l'instant. Crée le premier profil enfant.", 'Gardien Famille')
-            $r = Dialogue-NouveauProfil
-            if ($r) {
-                $c.profils = @(Nouveau-Profil $r.Nom $r.Compte)
+            # reprise automatique du compte de Maëly s'il existe (sites deja autorises repris depuis Edge)
+            $auto = @(Lister-Comptes | Where-Object { $_ -match 'ma.?ly' }) | Select-Object -First 1
+            if ($auto) {
+                $np = Profil-Avec-Import 'Maëly' $auto
+                $c.profils = @($np)
                 Sauver-Config $c
-                Ecrire-Journal ("Profil créé : " + $r.Nom + " (" + $r.Compte + ")")
+                Ecrire-Journal ("Profil repris automatiquement : Maëly (" + $auto + "), " + @($np.sites).Count + " site(s).")
+                [void][Windows.Forms.MessageBox]::Show("Le profil de Maëly (compte " + $auto + ") a été repris avec " + @($np.sites).Count + " site(s) autorisé(s).", 'Gardien Famille')
+            } else {
+                [void][Windows.Forms.MessageBox]::Show("Aucun profil pour l'instant. Crée le premier profil enfant.", 'Gardien Famille')
+                $r = Dialogue-NouveauProfil
+                if ($r) {
+                    $c.profils = @(Profil-Avec-Import $r.Nom $r.Compte)
+                    Sauver-Config $c
+                    Ecrire-Journal ("Profil créé : " + $r.Nom + " (" + $r.Compte + ")")
+                }
             }
         }
         Remplir-Profils $null
