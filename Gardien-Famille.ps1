@@ -7,11 +7,13 @@
 #  Reservee au compte administrateur du parent.
 #  Installation : double-clic sur Installer-Gardien.cmd
 # ==========================================================
-# GARDIEN-VERSION 1.2
-param([switch]$Moteur, [switch]$Installer, [switch]$Desinstaller, [switch]$SansMaj)
+# GARDIEN-VERSION 1.3
+param([switch]$Moteur, [switch]$Serveur, [switch]$Installer, [switch]$Desinstaller, [switch]$SansMaj)
 $ErrorActionPreference = 'Stop'
 
-$Version        = '1.2'
+$Version        = '1.3'
+$PortWeb        = 8765
+$NomTacheWeb    = 'GardienFamille-Serveur'
 $UrlMiseAJour   = 'https://raw.githubusercontent.com/Estawa/gardien-famille/main/'
 $NomScript      = 'Gardien-Famille.ps1'
 $Dossier        = Join-Path $env:ProgramData 'GardienFamille'
@@ -33,7 +35,7 @@ function Test-Admin {
 }
 
 # ---------- Elevation automatique (sauf tache planifiee) ----------
-if (-not $Moteur -and -not (Test-Admin)) {
+if (-not $Moteur -and -not $Serveur -and -not (Test-Admin)) {
     $arg = '-NoProfile -ExecutionPolicy Bypass '
     if (-not $Installer -and -not $Desinstaller) { $arg += '-WindowStyle Hidden ' }
     $arg += '-File "' + $PSCommandPath + '"'
@@ -618,6 +620,7 @@ function Verifier-MiseAJour {
         Copy-Item $tmp $inst -Force
         Remove-Item $tmp -Force -ErrorAction SilentlyContinue
         Ecrire-Journal ("Mise a jour installee : " + $Version + " -> " + $v)
+        try { Stop-ScheduledTask -TaskName $NomTacheWeb -ErrorAction SilentlyContinue; Start-ScheduledTask -TaskName $NomTacheWeb -ErrorAction SilentlyContinue } catch { }
         return $true
     } catch { return $false }
 }
@@ -662,6 +665,14 @@ function Installer-Gardien {
     Register-ScheduledTask -TaskName $NomTache -Action $action -Trigger @($t1, $t2) -Principal $princ -Force | Out-Null
     Write-Host "  Tache automatique creee (controle chaque minute)." -ForegroundColor Green
 
+    $actionW = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument ('-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $dest + '" -Serveur')
+    $paramW = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 5 -RestartInterval (New-TimeSpan -Minutes 1) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+    Register-ScheduledTask -TaskName $NomTacheWeb -Action $actionW -Trigger (New-ScheduledTaskTrigger -AtStartup) -Principal $princ -Settings $paramW -Force | Out-Null
+    Remove-NetFirewallRule -DisplayName 'GardienFamille-Web' -ErrorAction SilentlyContinue
+    New-NetFirewallRule -DisplayName 'GardienFamille-Web' -Direction Inbound -Protocol TCP -LocalPort $PortWeb -Action Allow -RemoteAddress LocalSubnet -Profile Any | Out-Null
+    Start-ScheduledTask -TaskName $NomTacheWeb
+    Write-Host ("  Serveur telephone installe (port " + $PortWeb + ", reseau de la maison seulement).") -ForegroundColor Green
+
     $bureau = [Environment]::GetFolderPath('Desktop')
     $lnk = Join-Path $bureau 'Gardien Famille.lnk'
     $sh = New-Object -ComObject WScript.Shell
@@ -686,10 +697,316 @@ function Installer-Gardien {
 
 function Retirer-Tout {
     Unregister-ScheduledTask -TaskName $NomTache -Confirm:$false -ErrorAction SilentlyContinue
+    Stop-ScheduledTask -TaskName $NomTacheWeb -ErrorAction SilentlyContinue
+    Unregister-ScheduledTask -TaskName $NomTacheWeb -Confirm:$false -ErrorAction SilentlyContinue
+    Remove-NetFirewallRule -DisplayName 'GardienFamille-Web' -ErrorAction SilentlyContinue
     $c = Lire-Config
     foreach ($p in $c.profils) { Retirer-Profil-Windows $p }
     Ecrire-Journal "Verrou retire (tache, pare-feu, regles Edge)."
 }
+
+# ================== SERVEUR WEB (telephone / Explorateur) ==================
+function Hash-Pin([string]$pin, [string]$sel) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    $b = $sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($sel + ':' + $pin))
+    return (($b | ForEach-Object { $_.ToString('x2') }) -join '')
+}
+
+function Definir-Pin([string]$pin) {
+    $c = Lire-Config
+    $sel = [guid]::NewGuid().ToString('N')
+    $h = Hash-Pin $pin $sel
+    if ($c.PSObject.Properties.Name -contains 'pin_sel') { $c.pin_sel = $sel; $c.pin_hash = $h }
+    else { Add-Member -InputObject $c -NotePropertyName pin_sel -NotePropertyValue $sel; Add-Member -InputObject $c -NotePropertyName pin_hash -NotePropertyValue $h }
+    Sauver-Config $c
+    Ecrire-Journal "Code d'acces telephone modifie."
+}
+
+function Modifier-Compte([string]$compte, [scriptblock]$bloc) {
+    $c = Lire-Config
+    foreach ($p in $c.profils) { if ($p.compte -ieq $compte) { & $bloc $p; break } }
+    Sauver-Config $c
+}
+
+function Repondre($ctx, [int]$code, [string]$type, [string]$texte) {
+    $b = [Text.Encoding]::UTF8.GetBytes($texte)
+    $ctx.Response.StatusCode = $code
+    $ctx.Response.ContentType = $type + '; charset=utf-8'
+    $ctx.Response.Headers.Add('Cache-Control', 'no-store')
+    $ctx.Response.ContentLength64 = $b.Length
+    $ctx.Response.OutputStream.Write($b, 0, $b.Length)
+    $ctx.Response.OutputStream.Close()
+}
+
+function Etat-Api {
+    $c = Lire-Config
+    $now = Get-Date
+    $res = @()
+    foreach ($p in $c.profils) {
+        $sites = @()
+        foreach ($s in ($p.sites | Sort-Object domaine)) {
+            $pa = Depuis-Texte $s.pause
+            $e = Depuis-Texte $s.expire
+            $etat = 'ok'
+            if ($e -and $e -le $now) { continue }
+            if ($pa -and $pa -gt $now) { $etat = 'bloque' }
+            $txt = ''
+            if ($e) { $txt = $e.ToString('dd/MM HH:mm', $Fr) }
+            $sites += [pscustomobject]@{ domaine = $s.domaine; etat = $etat; jusqua = $txt }
+        }
+        $j = Depuis-Texte $p.coupure_jusqua
+        $jt = ''
+        if ($p.coupure_active -and $j) { $jt = $j.ToString('HH:mm', $Fr) }
+        $util = [int][math]::Round((Temps-Utilise $p.compte).TotalMinutes)
+        $rest = $null
+        $raison = ''
+        if ($p.temps_actif) {
+            $a = Autorisation-Temps $p $now
+            $rest = [int][math]::Round($a.Restant.TotalMinutes)
+            if (-not $a.Ok) { $raison = $a.Raison }
+        }
+        $res += [pscustomobject]@{
+            nom = $p.nom; compte = $p.compte
+            coupe = [bool]$p.coupure_active; coupe_jusqua = $jt
+            session = (Session-Active $p.compte)
+            utilise = $util; restant = $rest; raison = $raison
+            temps_actif = [bool]$p.temps_actif
+            sites = $sites
+        }
+    }
+    return $res
+}
+
+function Action-Api($d) {
+    $compte = [string]$d.compte
+    $c = Lire-Config
+    $existe = $false
+    foreach ($p in $c.profils) { if ($p.compte -ieq $compte) { $existe = $true; $nom = $p.nom } }
+    if ($d.action -ne 'etat' -and $d.action -ne 'connexions' -and -not $existe) { throw 'Profil inconnu.' }
+    $min = 0
+    if ($d.minutes) { $min = [int]$d.minutes }
+    if ($min -lt 0 -or $min -gt 100000) { throw 'Duree invalide.' }
+    switch ([string]$d.action) {
+        'etat' { return (Etat-Api) }
+        'connexions' {
+            $out = @()
+            foreach ($s in (Lire-Sessions $compte 7 | Sort-Object Debut -Descending)) {
+                $fin = '(en cours)'; $du = ''
+                if ($s.Fin) { $fin = $s.Fin.ToString('HH:mm', $Fr); $du = Format-Duree ($s.Fin - $s.Debut) }
+                $out += [pscustomobject]@{ jour = $s.Debut.ToString('ddd dd/MM', $Fr); debut = $s.Debut.ToString('HH:mm', $Fr); fin = $fin; duree = $du }
+            }
+            return $out
+        }
+        'couper' {
+            Modifier-Compte $compte { param($p)
+                $p.coupure_active = $true
+                if ($min -gt 0) { $p.coupure_jusqua = Vers-Texte ((Get-Date).AddMinutes($min)) } else { $p.coupure_jusqua = $null }
+            }
+            Ecrire-Journal ($nom + " : internet COUPE depuis le telephone (" + (Texte-Duree $min) + ")")
+        }
+        'retablir' {
+            Modifier-Compte $compte { param($p) $p.coupure_active = $false; $p.coupure_jusqua = $null }
+            Ecrire-Journal ($nom + " : internet RETABLI depuis le telephone")
+        }
+        'autoriser' {
+            $dom = Normaliser-Domaine ([string]$d.domaine)
+            if (-not $dom) { throw 'Adresse de site non valide.' }
+            $exp = $null
+            if ($min -gt 0) { $exp = Vers-Texte ((Get-Date).AddMinutes($min)) }
+            Modifier-Compte $compte { param($p)
+                $p.sites = @($p.sites | Where-Object { $_.domaine -ne $dom })
+                $p.sites += [pscustomobject]@{ domaine = $dom; expire = $exp; pause = $null }
+            }
+            Ecrire-Journal ($nom + " : site autorise depuis le telephone : " + $dom + " (" + (Texte-Duree $min) + ")")
+        }
+        'bloquer' {
+            $dom = Normaliser-Domaine ([string]$d.domaine)
+            $fin = '9999-12-31 00:00:00'
+            if ($min -gt 0) { $fin = Vers-Texte ((Get-Date).AddMinutes($min)) }
+            Modifier-Compte $compte { param($p) foreach ($s in $p.sites) { if ($s.domaine -eq $dom) { $s.pause = $fin } } }
+            Ecrire-Journal ($nom + " : site bloque depuis le telephone : " + $dom)
+        }
+        'debloquer' {
+            $dom = Normaliser-Domaine ([string]$d.domaine)
+            Modifier-Compte $compte { param($p) foreach ($s in $p.sites) { if ($s.domaine -eq $dom) { $s.pause = $null } } }
+            Ecrire-Journal ($nom + " : site debloque depuis le telephone : " + $dom)
+        }
+        'retirer' {
+            $dom = Normaliser-Domaine ([string]$d.domaine)
+            Modifier-Compte $compte { param($p) $p.sites = @($p.sites | Where-Object { $_.domaine -ne $dom }) }
+            Ecrire-Journal ($nom + " : site retire depuis le telephone : " + $dom)
+        }
+        'bonus' {
+            if ($min -le 0) { throw 'Duree invalide.' }
+            $auj = (Get-Date).ToString('yyyy-MM-dd', $Inv)
+            Modifier-Compte $compte { param($p)
+                if ($p.bonus_date -eq $auj) { $p.bonus_min = [int]$p.bonus_min + $min } else { $p.bonus_date = $auj; $p.bonus_min = $min }
+            }
+            Ecrire-Journal ($nom + " : +" + $min + " min accordees depuis le telephone")
+        }
+        'deconnecter' {
+            [void](Deconnecter-Utilisateur $compte "Papa ferme la session. Enregistre ton travail.")
+            Ecrire-Journal ($nom + " : session fermee depuis le telephone")
+        }
+        default { throw 'Action inconnue.' }
+    }
+    [void](Appliquer $true)
+    return @{ ok = $true }
+}
+
+function Serveur-Traiter($ctx) {
+    $req = $ctx.Request
+    $chemin = $req.Url.AbsolutePath
+    if ($req.HttpMethod -eq 'GET' -and ($chemin -eq '/' -or $chemin -eq '/index.html')) {
+        Repondre $ctx 200 'text/html' $script:PageWeb
+        return
+    }
+    if ($req.HttpMethod -ne 'POST') { Repondre $ctx 404 'text/plain' 'Introuvable'; return }
+    $corps = ''
+    $sr = New-Object IO.StreamReader($req.InputStream, [Text.Encoding]::UTF8)
+    $corps = $sr.ReadToEnd()
+    $d = $null
+    try { $d = $corps | ConvertFrom-Json } catch { Repondre $ctx 400 'application/json' '{"erreur":"requete invalide"}'; return }
+    $ip = [string]$req.RemoteEndPoint.Address
+    $now = Get-Date
+
+    if ($chemin -eq '/api/login') {
+        $e = $script:Echecs[$ip]
+        if ($e -and $e.N -ge 5 -and $e.Fin -gt $now) { Repondre $ctx 429 'application/json' '{"erreur":"Trop d essais, attends 5 minutes."}'; return }
+        $c = Lire-Config
+        if (-not ($c.PSObject.Properties.Name -contains 'pin_hash') -or -not $c.pin_hash) { Repondre $ctx 403 'application/json' '{"erreur":"Aucun code defini dans Gardien (onglet Outils)."}'; return }
+        if ((Hash-Pin ([string]$d.pin) $c.pin_sel) -eq $c.pin_hash) {
+            $script:Echecs.Remove($ip)
+            $t = [guid]::NewGuid().ToString('N')
+            $script:Tokens[$t] = $now.AddHours(8)
+            Repondre $ctx 200 'application/json' (@{ token = $t } | ConvertTo-Json -Compress)
+        } else {
+            if (-not $e -or $e.Fin -le $now) { $e = [pscustomobject]@{ N = 0; Fin = $now.AddMinutes(5) } }
+            $e.N++
+            $script:Echecs[$ip] = $e
+            Ecrire-Journal ("Code telephone errone depuis " + $ip)
+            Repondre $ctx 401 'application/json' '{"erreur":"Code incorrect."}'
+        }
+        return
+    }
+
+    $tok = [string]$req.Headers['X-Token']
+    if (-not $tok -or -not $script:Tokens.ContainsKey($tok) -or $script:Tokens[$tok] -le $now) {
+        Repondre $ctx 401 'application/json' '{"erreur":"session"}'
+        return
+    }
+    if ($chemin -ne '/api/action') { Repondre $ctx 404 'text/plain' 'Introuvable'; return }
+    try {
+        $r = Action-Api $d
+        $json = ConvertTo-Json -InputObject @($r) -Depth 6 -Compress
+        if ($d.action -ne 'etat' -and $d.action -ne 'connexions') { $json = '[{"ok":true}]' }
+        Repondre $ctx 200 'application/json' $json
+    } catch {
+        $m = ($_.Exception.Message -replace '"', "'")
+        Repondre $ctx 400 'application/json' ('{"erreur":"' + $m + '"}')
+    }
+}
+
+function Serveur-Lancer {
+    $script:Tokens = @{}
+    $script:Echecs = @{}
+    $script:PageWeb = $PageHtml
+    $l = New-Object Net.HttpListener
+    $l.Prefixes.Add("http://+:$PortWeb/")
+    $l.Start()
+    Ecrire-Journal ("Serveur telephone demarre (port " + $PortWeb + ").")
+    while ($l.IsListening) {
+        $ctx = $l.GetContext()
+        try { Serveur-Traiter $ctx }
+        catch { try { Repondre $ctx 500 'application/json' '{"erreur":"interne"}' } catch { } }
+    }
+}
+
+$PageHtml = @'
+<!DOCTYPE html>
+<html lang="fr"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Gardien Famille</title>
+<style>
+body{font-family:system-ui,sans-serif;margin:0;background:#f2f4f7;color:#111}
+header{background:#1f3a5f;color:#fff;padding:14px 16px;font-size:20px;font-weight:600}
+.c{max-width:640px;margin:0 auto;padding:12px}
+.carte{background:#fff;border-radius:12px;padding:14px;margin-bottom:14px;box-shadow:0 1px 3px #0002}
+h2{margin:0 0 6px;font-size:20px}
+.ok{color:#1b7a3a;font-weight:600}.ko{color:#b3261e;font-weight:600}
+button{font-size:16px;padding:11px 14px;margin:4px 4px 4px 0;border:0;border-radius:8px;background:#1f3a5f;color:#fff}
+button.r{background:#b3261e}button.v{background:#1b7a3a}button.g{background:#667}
+input,select{font-size:16px;padding:10px;border:1px solid #bbb;border-radius:8px;width:100%;box-sizing:border-box;margin:4px 0}
+.s{display:flex;align-items:center;justify-content:space-between;border-top:1px solid #eee;padding:7px 0;font-size:15px}
+.s small{color:#666}.b{color:#b3261e}
+#err{color:#b3261e;padding:6px 0}
+.ligne{display:flex;gap:6px}.ligne>*{flex:1}
+</style></head><body>
+<header>Gardien Famille</header>
+<div class="c" id="app"></div>
+<script>
+var T=sessionStorage.getItem('gt')||'';
+function el(h){var d=document.createElement('div');d.innerHTML=h;return d}
+async function api(chemin,corps){
+  var r=await fetch(chemin,{method:'POST',headers:{'X-Token':T},body:JSON.stringify(corps)});
+  var j=null;try{j=await r.json()}catch(e){}
+  if(r.status==401&&chemin!='/api/login'){T='';sessionStorage.removeItem('gt');connexion();throw new Error('session')}
+  if(!r.ok)throw new Error((j&&j.erreur)||'Erreur');
+  return j;
+}
+function connexion(){
+  var a=document.getElementById('app');a.innerHTML='<div class="carte"><h2>Code d\'accès</h2><input id="pin" type="password" inputmode="numeric" placeholder="Code"><button id="go">Entrer</button><div id="err"></div></div>';
+  document.getElementById('go').onclick=async function(){
+    try{var j=await api('/api/login',{pin:document.getElementById('pin').value});T=j.token;sessionStorage.setItem('gt',T);charger()}
+    catch(e){document.getElementById('err').textContent=e.message}
+  };
+}
+function duree(m){if(m==null)return'';if(m<60)return m+' min';return Math.floor(m/60)+' h '+('0'+(m%60)).slice(-2)}
+function demande(q,def){var v=prompt(q,def);if(v===null)return null;var n=parseInt(v,10);return isNaN(n)?null:n}
+async function agir(o){try{await api('/api/action',o);charger()}catch(e){alert(e.message)}}
+async function charger(){
+  var a=document.getElementById('app');
+  var e;try{e=await api('/api/action',{action:'etat'})}catch(x){return}
+  a.innerHTML='<div id="err"></div>';
+  e.forEach(function(p){
+    var h='<div class="carte"><h2>'+p.nom+'</h2>';
+    h+='<div>Internet : '+(p.coupe?'<span class="ko">COUPÉ'+(p.coupe_jusqua?' jusqu\'à '+p.coupe_jusqua:'')+'</span>':'<span class="ok">ouvert (liste autorisée)</span>')+'</div>';
+    h+='<div>Session : '+(p.session?'<b>ouverte</b>':'fermée')+' · aujourd\'hui : '+duree(p.utilise)+'</div>';
+    if(p.temps_actif)h+='<div>Temps restant : '+(p.raison?'<span class="ko">'+p.raison+'</span>':duree(p.restant))+'</div>';
+    h+='<div style="margin-top:8px">';
+    h+=p.coupe?'<button class="v" data-a="retablir">Rétablir internet</button>':'<button class="r" data-a="couper">Couper…</button>';
+    h+='<button data-a="bonus">+ temps</button><button class="g" data-a="deconnecter">Fermer la session</button><button class="g" data-a="cx">Connexions</button></div>';
+    h+='<div id="cx_'+p.compte+'"></div><h3 style="margin:14px 0 4px">Sites</h3>';
+    p.sites.forEach(function(s){
+      h+='<div class="s"><span>'+s.domaine+' <small>'+(s.etat=='bloque'?'<span class="b">bloqué</span>':(s.jusqua?'jusqu\'au '+s.jusqua:''))+'</small></span><span>'
+      +(s.etat=='bloque'?'<button class="v" data-a="debloquer" data-d="'+s.domaine+'">Débloquer</button>':'<button class="r" data-a="bloquer" data-d="'+s.domaine+'">Bloquer</button>')
+      +'<button class="g" data-a="retirer" data-d="'+s.domaine+'">✕</button></span></div>';
+    });
+    h+='<div style="margin-top:10px"><input class="nd" placeholder="Nouveau site (ex : vikidia.org)"><div class="ligne"><input class="nm" type="number" placeholder="minutes (vide = toujours)"><button data-a="autoriser">Autoriser</button></div></div></div>';
+    var d=el(h);d.dataset.c=p.compte;a.appendChild(d);
+    d.querySelectorAll('button').forEach(function(b){b.onclick=function(){clic(p,b,d)}});
+  });
+}
+async function clic(p,b,d){
+  var act=b.dataset.a,o={action:act,compte:p.compte};
+  if(act=='couper'){var m=demande('Couper combien de minutes ? (0 = jusqu\'à rétablissement)','60');if(m===null)return;o.minutes=m}
+  else if(act=='bonus'){var m2=demande('Minutes à ajouter aujourd\'hui ?','15');if(m2===null)return;o.minutes=m2}
+  else if(act=='deconnecter'){if(!confirm('Fermer la session de '+p.nom+' ?'))return}
+  else if(act=='bloquer'){o.domaine=b.dataset.d;var m3=demande('Bloquer combien de minutes ? (0 = jusqu\'à nouvel ordre)','0');if(m3===null)return;o.minutes=m3}
+  else if(act=='debloquer'){o.domaine=b.dataset.d}
+  else if(act=='retirer'){if(!confirm('Retirer '+b.dataset.d+' ?'))return;o.domaine=b.dataset.d}
+  else if(act=='autoriser'){o.domaine=d.querySelector('.nd').value;var v=d.querySelector('.nm').value;o.minutes=v?parseInt(v,10):0}
+  else if(act=='cx'){
+    try{var r=await api('/api/action',{action:'connexions',compte:p.compte});
+      var z=document.getElementById('cx_'+p.compte);
+      z.innerHTML=r.length?r.map(function(s){return'<div class="s"><span>'+s.jour+' · '+s.debut+' → '+s.fin+'</span><span>'+s.duree+'</span></div>'}).join(''):'<div class="s">Aucune connexion (7 jours)</div>'}catch(e){alert(e.message)}
+    return}
+  agir(o);
+}
+if(T)charger();else connexion();
+setInterval(function(){if(T&&!document.hidden)charger()},60000);
+</script></body></html>
+'@
 
 # ================== INTERFACE ==================
 function Pt($x, $y) { New-Object Drawing.Point($x, $y) }
@@ -1315,7 +1632,16 @@ function Lancer-Gui {
     $bJ = Nouveau-Bouton 'Voir le journal' 116 130
     $bX = Nouveau-Bouton 'Tout retirer (désactiver)' 254 190
     $bM = Nouveau-Bouton 'Chercher une mise à jour' 452 190
-    $bar7.Controls.AddRange(@($bD, $bJ, $bX, $bM))
+    $bP = Nouveau-Bouton 'Code téléphone / télé' 650 190
+    $bar7.Controls.AddRange(@($bD, $bJ, $bX, $bM, $bP))
+    $bP.Add_Click({ try {
+        Add-Type -AssemblyName Microsoft.VisualBasic
+        $pin = [Microsoft.VisualBasic.Interaction]::InputBox("Choisis un code d'accès (6 chiffres ou plus) pour gérer Gardien depuis ton téléphone ou l'Explorateur TV.`r`nAdresse : http://" + $env:COMPUTERNAME + ":" + $PortWeb, 'Gardien Famille', '')
+        if ($pin) {
+            if ($pin.Length -lt 6) { [void][Windows.Forms.MessageBox]::Show('Code trop court (6 caractères minimum).', 'Gardien Famille') }
+            else { Definir-Pin $pin; [void][Windows.Forms.MessageBox]::Show('Code enregistré.', 'Gardien Famille') }
+        }
+    } catch { Sur-Erreur $_ } })
     $p7.Controls.Add($txt); $p7.Controls.Add($bar7)
     $script:txtOutils = $txt
     $bD.Add_Click({ try { $script:txtOutils.Text = Texte-Diagnostic } catch { Sur-Erreur $_ } })
@@ -1430,6 +1756,10 @@ if ($Desinstaller) {
     Retirer-Tout
     Write-Host "Verrou retire." -ForegroundColor Yellow
     Read-Host "Appuie sur Entree pour fermer"
+    exit
+}
+if ($Serveur) {
+    try { Serveur-Lancer } catch { Ecrire-Journal ("Erreur serveur : " + $_.Exception.Message) }
     exit
 }
 if ($Moteur) {
