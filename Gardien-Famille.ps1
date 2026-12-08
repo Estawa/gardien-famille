@@ -7,11 +7,11 @@
 #  Reservee au compte administrateur du parent.
 #  Installation : double-clic sur Installer-Gardien.cmd
 # ==========================================================
-# GARDIEN-VERSION 1.5
+# GARDIEN-VERSION 1.6
 param([switch]$Moteur, [switch]$Serveur, [switch]$Installer, [switch]$Desinstaller, [switch]$SansMaj)
 $ErrorActionPreference = 'Stop'
 
-$Version        = '1.5'
+$Version        = '1.6'
 $PortWeb        = 8766
 $NomTacheWeb    = 'GardienFamille-Serveur'
 $UrlMiseAJour   = 'https://raw.githubusercontent.com/Estawa/gardien-famille/main/'
@@ -994,7 +994,19 @@ function connexion(){
   };
 }
 function duree(m){if(m==null)return'';if(m<60)return m+' min';return Math.floor(m/60)+' h '+('0'+(m%60)).slice(-2)}
-function demande(q,def){var v=prompt(q,def);if(v===null)return null;var n=parseInt(v,10);return isNaN(n)?null:n}
+function demande(q,def){return new Promise(function(res){
+  var o=document.createElement('div');o.style.cssText='position:fixed;left:0;top:0;right:0;bottom:0;background:#0007;display:flex;align-items:center;justify-content:center;z-index:9';
+  var c=document.createElement('div');c.className='carte';c.style.cssText='width:min(340px,90%);margin:0';
+  var t=document.createElement('div');t.textContent=q;t.style.marginBottom='8px';
+  var i=document.createElement('input');i.type='number';i.inputMode='numeric';i.value=def;
+  var b1=document.createElement('button');b1.textContent='OK';
+  var b2=document.createElement('button');b2.textContent='Annuler';b2.className='g';
+  function fin(v){document.body.removeChild(o);res(v)}
+  b1.onclick=function(){var n=parseInt(i.value,10);fin(isNaN(n)?null:n)};
+  b2.onclick=function(){fin(null)};
+  i.onkeydown=function(e){if(e.key=='Enter')b1.onclick()};
+  c.appendChild(t);c.appendChild(i);c.appendChild(b1);c.appendChild(b2);o.appendChild(c);document.body.appendChild(o);i.focus();i.select();
+})}
 async function agir(o){try{await api('/api/action',o);charger()}catch(e){alert(e.message)}}
 async function charger(){
   var a=document.getElementById('app');
@@ -1021,10 +1033,10 @@ async function charger(){
 }
 async function clic(p,b,d){
   var act=b.dataset.a,o={action:act,compte:p.compte};
-  if(act=='couper'){var m=demande('Couper combien de minutes ? (0 = jusqu\'à rétablissement)','60');if(m===null)return;o.minutes=m}
-  else if(act=='bonus'){var m2=demande('Minutes à ajouter aujourd\'hui ?','15');if(m2===null)return;o.minutes=m2}
+  if(act=='couper'){var m=await demande('Couper combien de minutes ? (0 = jusqu\'à rétablissement)','60');if(m===null)return;o.minutes=m}
+  else if(act=='bonus'){var m2=await demande('Minutes à ajouter aujourd\'hui ?','15');if(m2===null)return;o.minutes=m2}
   else if(act=='deconnecter'){if(!confirm('Fermer la session de '+p.nom+' ?'))return}
-  else if(act=='bloquer'){o.domaine=b.dataset.d;var m3=demande('Bloquer combien de minutes ? (0 = jusqu\'à nouvel ordre)','0');if(m3===null)return;o.minutes=m3}
+  else if(act=='bloquer'){o.domaine=b.dataset.d;var m3=await demande('Bloquer combien de minutes ? (0 = jusqu\'à nouvel ordre)','0');if(m3===null)return;o.minutes=m3}
   else if(act=='debloquer'){o.domaine=b.dataset.d}
   else if(act=='retirer'){if(!confirm('Retirer '+b.dataset.d+' ?'))return;o.domaine=b.dataset.d}
   else if(act=='autoriser'){o.domaine=d.querySelector('.nd').value;var v=d.querySelector('.nm').value;o.minutes=v?parseInt(v,10):0}
